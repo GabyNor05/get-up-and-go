@@ -1,0 +1,248 @@
+rules_version = '2';
+
+// Get Up & Go: Firestore security rules
+// Matches the code on main (7f72b7e): the mobile app (Goers), the web portal (partners + admins)
+// and the admin demo generator.
+//
+// Who can do what, in short:
+// - Admins (Gaby's emails, or users/{uid}.role == "admin") can read and write everything.
+// - Goers manage their own profile, RSVP / check in for themselves, join and leave Circles,
+//   invite friends to Circles, post to their Circles' feeds and open support tickets.
+// - Partners manage their own venue and their own Happenings.
+// - Nobody can make themselves an admin, change their own role or status, or set their own Go-Points.
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    /* ---------------- helpers ---------------- */
+
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function me() {
+      return request.auth.uid;
+    }
+
+    // Same list as ADMIN_EMAILS in the app and the portal
+    function isAdminEmail() {
+      return signedIn()
+        && request.auth.token.get('email', '').lower() in ['gabynorris616@gmail.com', 'gabby.norris616@gmail.com'];
+    }
+
+    function myUser() {
+      return get(/databases/$(database)/documents/users/$(me()));
+    }
+
+    function hasRole(role) {
+      return signedIn()
+        && exists(/databases/$(database)/documents/users/$(me()))
+        && myUser().data.get('role', '') == role;
+    }
+
+    function isAdmin() {
+      return isAdminEmail() || hasRole('admin');
+    }
+
+    // Active (not suspended) venue partner
+    function isPartner() {
+      return hasRole('partner') && myUser().data.get('status', 'active') != 'suspended';
+    }
+
+    // Fields this update touches
+    function changed() {
+      return request.resource.data.diff(resource.data).affectedKeys();
+    }
+
+    function oldSet(field) {
+      return resource.data.get(field, []).toSet();
+    }
+
+    function newSet(field) {
+      return request.resource.data.get(field, []).toSet();
+    }
+
+    // The list gained exactly `id` and lost nothing
+    function addsOnly(field, id) {
+      return newSet(field).difference(oldSet(field)) == [id].toSet()
+        && oldSet(field).difference(newSet(field)).size() == 0;
+    }
+
+    // The list lost exactly `id` and gained nothing
+    function removesOnly(field, id) {
+      return oldSet(field).difference(newSet(field)) == [id].toSet()
+        && newSet(field).difference(oldSet(field)).size() == 0;
+    }
+
+    function unchanged(field) {
+      return newSet(field) == oldSet(field);
+    }
+
+    // Exactly one item was added or removed
+    function changesByOne(field) {
+      return newSet(field).difference(oldSet(field)).size() + oldSet(field).difference(newSet(field)).size() == 1;
+    }
+
+    /* ---------------- admins: everything ---------------- */
+
+    match /{document=**} {
+      allow read, write: if isAdmin();
+    }
+
+    /* ---------------- users ---------------- */
+    // users/{uid}: username, email, role (goer | partner | admin), status, createdAt
+
+    match /users/{userId} {
+      allow read: if signedIn();
+
+      // Sign-up: your own doc, as a Goer or partner only. Admins are added by an existing admin
+      // (or sign up with one of the admin emails, covered by the admin rule above).
+      allow create: if signedIn()
+        && userId == me()
+        && request.resource.data.get('role', '') in ['goer', 'partner']
+        && request.resource.data.get('status', 'active') == 'active';
+
+      // Edit profile (e.g. username), but never your own role or status
+      allow update: if signedIn()
+        && userId == me()
+        && !changed().hasAny(['uid', 'role', 'status']);
+    }
+
+    /* ---------------- goers ---------------- */
+    // goers/{uid}: goer_id, avatarPublicId, circles[], total_gp, monthly_gp, preferences, permissions
+
+    match /goers/{goerId} {
+      allow read: if signedIn();
+
+      // New profile starts at 0 GP (also covers joinCircle's merge-create)
+      allow create: if signedIn()
+        && goerId == me()
+        && request.resource.data.get('total_gp', 0) == 0
+        && request.resource.data.get('monthly_gp', 0) == 0;
+
+      allow update: if signedIn() && (
+        // Your own profile. Go-Points may only go up by one check-in (+50) at a time.
+        (goerId == me()
+          && !changed().hasAny(['uid', 'goer_id'])
+          && request.resource.data.get('total_gp', 0) - resource.data.get('total_gp', 0) in [0, 50]
+          && request.resource.data.get('monthly_gp', 0) - resource.data.get('monthly_gp', 0) in [0, 50])
+        ||
+        // Someone else's profile: only adding or removing one Circle
+        // (inviting a friend, or a Circle admin removing a member)
+        (changed().hasOnly(['circles']) && changesByOne('circles'))
+      );
+    }
+
+    /* ---------------- partners ---------------- */
+    // partners/{uid}: venue_name, locationName, google_maps_link, coordinates, bio, venue_images
+
+    match /partners/{partnerId} {
+      allow read: if signedIn();
+
+      // Portal sign-up writes users + partners in one batch, so check the users doc as it will be
+      allow create: if signedIn()
+        && partnerId == me()
+        && request.resource.data.get('uid', me()) == me()
+        && getAfter(/databases/$(database)/documents/users/$(me())).data.get('role', '') == 'partner';
+
+      allow update: if isPartner()
+        && partnerId == me()
+        && request.resource.data.get('uid', me()) == me();
+    }
+
+    /* ---------------- happenings ---------------- */
+    // happenings/{id}: partner_id, title, category, dateTime, location, rsvps[], attendees[]
+
+    match /happenings/{happeningId} {
+      allow read: if signedIn();
+
+      allow create: if isPartner()
+        && request.resource.data.partner_id == me();
+
+      allow update: if signedIn() && (
+        // The venue that owns it
+        (isPartner()
+          && resource.data.partner_id == me()
+          && request.resource.data.partner_id == me())
+        ||
+        // Goers: RSVP / un-RSVP themselves, and check themselves in (never out)
+        (changed().hasOnly(['rsvps', 'attendees'])
+          && (unchanged('rsvps') || addsOnly('rsvps', me()) || removesOnly('rsvps', me()))
+          && (unchanged('attendees') || addsOnly('attendees', me())))
+      );
+
+      allow delete: if isPartner()
+        && resource.data.partner_id == me();
+    }
+
+    /* ---------------- circles ---------------- */
+    // circles/{id}: title, emoji, tags, goer_ids[], join_code, max_size, everybody_sends_invites, created_by
+
+    match /circles/{circleId} {
+      // Signed-in Goers can find a Circle by join code
+      allow read: if signedIn();
+
+      allow create: if signedIn()
+        && request.resource.data.created_by == me()
+        && me() in request.resource.data.goer_ids
+        && request.resource.data.goer_ids.size() <= request.resource.data.get('max_size', 20);
+
+      allow update: if signedIn()
+        && request.resource.data.get('goer_ids', []).size() <= request.resource.data.get('max_size', 20)
+        && (
+          // Circle admin: edit details, invite, remove members
+          (resource.data.created_by == me()
+            && request.resource.data.created_by == me())
+          ||
+          // Anyone: join with a code, or leave
+          (changed().hasOnly(['goer_ids'])
+            && (addsOnly('goer_ids', me()) || removesOnly('goer_ids', me())))
+          ||
+          // Members: invite one friend, if the Circle allows it
+          (changed().hasOnly(['goer_ids'])
+            && me() in resource.data.goer_ids
+            && resource.data.get('everybody_sends_invites', true) == true
+            && newSet('goer_ids').difference(oldSet('goer_ids')).size() == 1
+            && oldSet('goer_ids').difference(newSet('goer_ids')).size() == 0)
+        );
+
+      allow delete: if signedIn()
+        && resource.data.created_by == me();
+    }
+
+    /* ---------------- circle_feed ---------------- */
+    // circle_feed/{id}: circle_id, goer_uid, username, type, happening_id, happening_title, created_at
+
+    match /circle_feed/{itemId} {
+      allow read: if signedIn();
+
+      // Post as yourself, only to a Circle you're in
+      allow create: if signedIn()
+        && request.resource.data.goer_uid == me()
+        && me() in get(/databases/$(database)/documents/circles/$(request.resource.data.circle_id)).data.goer_ids;
+
+      allow delete: if signedIn()
+        && resource.data.goer_uid == me();
+    }
+
+    /* ---------------- levels ---------------- */
+
+    match /levels/{levelId} {
+      allow read: if signedIn();
+    }
+
+    /* ---------------- support_tickets ---------------- */
+    // support_tickets/{id}: uid, username, email, subject, message, topic, status, source, admin_note
+
+    match /support_tickets/{ticketId} {
+      allow create: if signedIn()
+        && request.resource.data.uid == me()
+        && request.resource.data.status == 'open'
+        && !('admin_note' in request.resource.data);
+
+      // Your own tickets (admins see all through the admin rule)
+      allow read: if signedIn()
+        && resource.data.uid == me();
+    }
+  }
+}
